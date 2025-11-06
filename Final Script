@@ -1,0 +1,111 @@
+import os, random, io, pickle, time
+from googleapiclient.discovery import build
+from google_auth_oauthlib.flow import InstalledAppFlow
+from google.auth.transport.requests import Request
+from googleapiclient.http import MediaIoBaseDownload
+from moviepy.editor import ImageSequenceClip
+from PIL import Image
+
+# ---- Google Auth ----
+SCOPES = ['https://www.googleapis.com/auth/drive.readonly']
+
+def authenticate_drive():
+    creds = None
+    if os.path.exists('token.pickle'):
+        with open('token.pickle', 'rb') as token:
+            creds = pickle.load(token)
+
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+        else:
+            flow = InstalledAppFlow.from_client_secrets_file('credentials.json', SCOPES)
+            creds = flow.run_local_server(port=0)
+        with open('token.pickle', 'wb') as token:
+            pickle.dump(creds, token)
+    return build('drive', 'v3', credentials=creds)
+
+# ---- Fetch all images (including subfolders) ----
+def get_all_images(service, folder_id):
+    images = []
+    query = f"'{folder_id}' in parents and trashed = false"
+    results = service.files().list(q=query, fields="files(id, name, mimeType)").execute()
+    files = results.get('files', [])
+
+    for file in files:
+        if file['mimeType'] == 'application/vnd.google-apps.folder':
+            images += get_all_images(service, file['id'])  # recursion for subfolders
+        elif file['mimeType'].startswith('image/'):
+            images.append(file)
+    return images
+
+# ---- Download selected images ----
+def download_images(service, image_list, download_path='photos'):
+    if not os.path.exists(download_path):
+        os.makedirs(download_path)
+
+    total = len(image_list)
+    for i, file in enumerate(image_list, start=1):
+        print(f"⬇️  Downloading {i}/{total}: {file['name']}")
+        request = service.files().get_media(fileId=file['id'])
+        fh = io.FileIO(os.path.join(download_path, file['name']), 'wb')
+        downloader = MediaIoBaseDownload(fh, request)
+        done = False
+        while not done:
+            status, done = downloader.next_chunk()
+        fh.close()
+    print("✅ All images downloaded.\n")
+
+# ---- Create video ----
+def create_video(image_folder='photos', output_file='output.mp4'):
+    image_files = [
+        os.path.join(image_folder, img)
+        for img in os.listdir(image_folder)
+        if img.lower().endswith(('png', 'jpg', 'jpeg'))
+    ]
+    image_files.sort()
+
+    if not image_files:
+        print("❌ No images found in folder.")
+        return
+
+    print(f"🖼 Found {len(image_files)} images. Resizing now...")
+
+    # Get size of first image
+    first_img = Image.open(image_files[0])
+    target_size = first_img.size  # (width, height)
+
+    resized_files = []
+    total = len(image_files)
+
+    for i, img_path in enumerate(image_files, start=1):
+        img = Image.open(img_path)
+        img_resized = img.resize(target_size)
+        resized_path = os.path.join(image_folder, f"resized_{os.path.basename(img_path)}")
+        img_resized.save(resized_path)
+        resized_files.append(resized_path)
+        print(f"Resized {i}/{total} -> {os.path.basename(img_path)}")
+        time.sleep(0.1)
+
+    print("✅ All images resized. Starting video creation...")
+
+    # Create video
+    clip = ImageSequenceClip(resized_files, fps=1)
+    clip.write_videofile(output_file, codec='libx264', fps=24)
+
+    print(f"🎬 Done! Video created: {output_file}")
+
+# ---- Main ----
+service = authenticate_drive()
+folder_id = '12rBCzZyHJdFDxBwSk1ENaKURv24LqSWA'  # Replace this with your Google Drive folder ID
+
+print("🔍 Scanning Google Drive folder (including subfolders)...")
+images = get_all_images(service, folder_id)
+print(f"Total images found: {len(images)}")
+
+if len(images) == 0:
+    print("⚠️ No images found in this folder.")
+else:
+    selected = random.sample(images, min(len(images), 10))  # pick 10 random images
+    download_images(service, selected)
+    create_video()
